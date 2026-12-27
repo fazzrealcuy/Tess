@@ -1,14 +1,20 @@
 package com.example.localsplitinstaller
 
 import android.app.PendingIntent
+import android.app.admin.DevicePolicyManager
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import java.io.File
@@ -18,41 +24,178 @@ import java.util.zip.ZipInputStream
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var statusText: TextView
+    data class TargetApp(val label: String, val packageName: String)
+
+    private val targets = listOf(
+        TargetApp("WhatsApp", "com.whatsapp"),
+        TargetApp("WhatsApp Business", "com.whatsapp.w4b"),
+        TargetApp("Super Proxy", "com.scheler.superproxy")
+    )
+
+    private lateinit var profileStatusText: TextView
+    private lateinit var logText: TextView
+    private var activeTarget: TargetApp? = null
+    private val rowStatusViews = mutableMapOf<String, TextView>()
 
     private val pickFileLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            Thread { installFromUri(uri) }.start()
+            val label = activeTarget?.label ?: "APK Lokal"
+            Thread { installFromUri(uri, label) }.start()
         }
+    }
+
+    private val provisionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            updateLog("Permintaan pembuatan Work Profile diterima sistem.")
+        } else {
+            updateLog("Pembuatan Work Profile dibatalkan atau tidak didukung perangkat.")
+        }
+        refreshStatus()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val button = Button(this).apply {
-            text = "Pilih APK / XAPK / APKS Lokal"
-            setOnClickListener {
-                pickFileLauncher.launch(arrayOf("*/*"))
-            }
-        }
-        statusText = TextView(this).apply {
-            text = "Siap memilih file paket lokal."
-            setPadding(32, 32, 32, 32)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(32, 48, 32, 48)
         }
 
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(32, 64, 32, 32)
-            addView(button)
-            addView(statusText)
+        profileStatusText = TextView(this).apply {
+            textSize = 15f
+            setPadding(0, 0, 0, 24)
         }
-        setContentView(layout)
+        root.addView(profileStatusText)
+
+        val btnCreateProfile = Button(this).apply {
+            text = "Buat Work Profile"
+            setOnClickListener { startWorkProfileProvisioning() }
+        }
+        root.addView(btnCreateProfile)
+
+        targets.forEach { target ->
+            val title = TextView(this).apply {
+                text = "${target.label} (${target.packageName})"
+                textSize = 14f
+                setPadding(0, 32, 0, 4)
+            }
+            val statusView = TextView(this).apply {
+                textSize = 13f
+                setPadding(0, 0, 0, 8)
+            }
+            rowStatusViews[target.packageName] = statusView
+
+            val btnRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            val btnInstall = Button(this).apply {
+                text = "Pilih & Pasang"
+                setOnClickListener {
+                    activeTarget = target
+                    pickFileLauncher.launch(arrayOf("*/*"))
+                }
+            }
+            val btnOpen = Button(this).apply {
+                text = "Buka"
+                setOnClickListener { launchApp(target.packageName) }
+            }
+            btnRow.addView(btnInstall)
+            btnRow.addView(btnOpen)
+
+            root.addView(title)
+            root.addView(statusView)
+            root.addView(btnRow)
+        }
+
+        logText = TextView(this).apply {
+            text = "Siap digunakan."
+            setPadding(0, 32, 0, 0)
+        }
+        root.addView(logText)
+
+        setContentView(ScrollView(this).apply { addView(root) })
     }
 
-    private fun installFromUri(uri: Uri) {
-        updateStatus("Menyiapkan sesi PackageInstaller...")
+    override fun onResume() {
+        super.onResume()
+        refreshStatus()
+    }
+
+    private fun refreshStatus() {
+        val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+        val isProfileOwner = dpm.isProfileOwnerApp(packageName)
+        profileStatusText.text = if (isProfileOwner) {
+            "Status Profil: Berjalan di dalam Work Profile (Profile Owner)"
+        } else {
+            "Status Profil: Profil Utama (bukan Profile Owner)"
+        }
+
+        targets.forEach { target ->
+            val installed = isPackageInstalled(target.packageName)
+            rowStatusViews[target.packageName]?.text =
+                if (installed) "Status: Sudah terpasang" else "Status: Belum terpasang"
+        }
+    }
+
+    private fun isPackageInstalled(pkg: String): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(pkg, 0)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun launchApp(pkg: String) {
+        val intent = packageManager.getLaunchIntentForPackage(pkg)
+        if (intent != null) {
+            startActivity(intent)
+        } else {
+            Toast.makeText(this, "Aplikasi belum terpasang di profil ini.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun startWorkProfileProvisioning() {
+        val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+        if (dpm.isProfileOwnerApp(packageName)) {
+            Toast.makeText(this, "Sudah berada di dalam Work Profile.", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val adminComponent = ComponentName(this, MyDeviceAdminReceiver::class.java)
+        val intent = Intent(DevicePolicyManager.ACTION_PROVISION_MANAGED_PROFILE).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                putExtra(
+                    DevicePolicyManager.EXTRA_PROVISIONING_DEVICE_ADMIN_COMPONENT_NAME,
+                    adminComponent
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                putExtra(
+                    DevicePolicyManager.EXTRA_PROVISIONING_DEVICE_ADMIN_PACKAGE_NAME,
+                    packageName
+                )
+            }
+        }
+
+        if (intent.resolveActivity(packageManager) != null) {
+            provisionLauncher.launch(intent)
+        } else {
+            updateLog("Perangkat ini tidak mendukung pembuatan Work Profile.")
+        }
+    }
+
+    private fun installFromUri(uri: Uri, label: String) {
+        updateLog("Memproses file untuk $label...")
         val installer = packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
         val sessionId = installer.createSession(params)
@@ -66,7 +209,7 @@ class MainActivity : AppCompatActivity() {
 
             val apkFiles = extractApks(uri, tempDir)
             if (apkFiles.isEmpty()) {
-                updateStatus("Tidak ada file .apk yang ditemukan.")
+                updateLog("Tidak ada file .apk yang ditemukan di dalam file yang dipilih.")
                 session.abandon()
                 return
             }
@@ -84,11 +227,14 @@ class MainActivity : AppCompatActivity() {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
             val pendingIntent = PendingIntent.getBroadcast(this, sessionId, intent, flags)
 
-            updateStatus("Mengirim ${filtered.size} split ke installer...")
+            updateLog("Mengirim ${filtered.size} split ($label) ke PackageInstaller...")
             session.commit(pendingIntent.intentSender)
+        } catch (e: SecurityException) {
+            runCatching { session.abandon() }
+            updateLog("File tidak bisa dibaca (mungkin pending/di Trash). Pindahkan ke folder Download lalu coba lagi.")
         } catch (e: Exception) {
             runCatching { session.abandon() }
-            updateStatus("Error: ${e.message}")
+            updateLog("Error: ${e.message}")
         } finally {
             runCatching { session.close() }
         }
@@ -136,7 +282,7 @@ class MainActivity : AppCompatActivity() {
         }.ifEmpty { files }
     }
 
-    private fun updateStatus(text: String) {
-        runOnUiThread { statusText.text = text }
+    private fun updateLog(text: String) {
+        runOnUiThread { logText.text = text }
     }
 }
