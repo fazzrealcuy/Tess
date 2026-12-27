@@ -30,10 +30,10 @@ class InstallReceiver : BroadcastReceiver() {
                 }
             }
             PackageInstaller.STATUS_SUCCESS -> {
-                Toast.makeText(context, "Instalasi berhasil", Toast.LENGTH_LONG).show()
+                Toast.makeText(context, "Instalasi berhasil!", Toast.LENGTH_LONG).show()
             }
             else -> {
-                Log.e("LocalSplitInstaller", "Gagal ($status): $message")
+                Log.e("WorkProfileInstaller", "Gagal ($status): $message")
                 Toast.makeText(context, "Gagal ($status): $message", Toast.LENGTH_LONG).show()
             }
         }
