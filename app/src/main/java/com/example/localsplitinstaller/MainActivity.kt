@@ -33,9 +33,11 @@ class MainActivity : AppCompatActivity() {
     )
 
     private lateinit var profileStatusText: TextView
+    private lateinit var btnCreateProfile: Button
     private lateinit var logText: TextView
     private var activeTarget: TargetApp? = null
     private val rowStatusViews = mutableMapOf<String, TextView>()
+    private val installButtons = mutableListOf<Button>()
 
     private val pickFileLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -50,7 +52,7 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == RESULT_OK) {
-            updateLog("Permintaan pembuatan Work Profile diterima sistem.")
+            updateLog("Work Profile dibuat! Sekarang buka aplikasi ini dari tab WORK (ikon koper) untuk memasang aplikasi.")
         } else {
             updateLog("Pembuatan Work Profile dibatalkan atau tidak didukung perangkat.")
         }
@@ -71,7 +73,7 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(profileStatusText)
 
-        val btnCreateProfile = Button(this).apply {
+        btnCreateProfile = Button(this).apply {
             text = "Buat Work Profile"
             setOnClickListener { startWorkProfileProvisioning() }
         }
@@ -93,12 +95,22 @@ class MainActivity : AppCompatActivity() {
                 orientation = LinearLayout.HORIZONTAL
             }
             val btnInstall = Button(this).apply {
-                text = "Pilih & Pasang"
+                text = "Pilih & Pasang (Work)"
                 setOnClickListener {
+                    if (!isInWorkProfile()) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Buka aplikasi ini dari dalam Work Profile (tab Kerja / ikon koper)!",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@setOnClickListener
+                    }
                     activeTarget = target
                     pickFileLauncher.launch(arrayOf("*/*"))
                 }
             }
+            installButtons.add(btnInstall)
+
             val btnOpen = Button(this).apply {
                 text = "Buka"
                 setOnClickListener { launchApp(target.packageName) }
@@ -125,19 +137,29 @@ class MainActivity : AppCompatActivity() {
         refreshStatus()
     }
 
-    private fun refreshStatus() {
+    private fun isInWorkProfile(): Boolean {
         val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
-        val isProfileOwner = dpm.isProfileOwnerApp(packageName)
-        profileStatusText.text = if (isProfileOwner) {
-            "Status Profil: Berjalan di dalam Work Profile (Profile Owner)"
+        return dpm.isProfileOwnerApp(packageName)
+    }
+
+    private fun refreshStatus() {
+        val inWork = isInWorkProfile()
+        btnCreateProfile.isEnabled = !inWork
+
+        profileStatusText.text = if (inWork) {
+            "Status Profil: WORK PROFILE AKTIF (siap pasang di profil kerja)"
         } else {
-            "Status Profil: Profil Utama (bukan Profile Owner)"
+            "Status Profil: PROFIL UTAMA\nBuat Work Profile dulu, lalu buka ikon aplikasi ini yang ada di tab Work (ikon koper) untuk instalasi."
+        }
+
+        installButtons.forEach { btn ->
+            btn.isEnabled = inWork
         }
 
         targets.forEach { target ->
             val installed = isPackageInstalled(target.packageName)
             rowStatusViews[target.packageName]?.text =
-                if (installed) "Status: Sudah terpasang" else "Status: Belum terpasang"
+                if (installed) "Status di profil ini: Sudah terpasang" else "Status di profil ini: Belum terpasang"
         }
     }
 
@@ -165,8 +187,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startWorkProfileProvisioning() {
-        val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
-        if (dpm.isProfileOwnerApp(packageName)) {
+        if (isInWorkProfile()) {
             Toast.makeText(this, "Sudah berada di dalam Work Profile.", Toast.LENGTH_SHORT).show()
             return
         }
@@ -195,7 +216,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun installFromUri(uri: Uri, label: String) {
-        updateLog("Memproses file untuk $label...")
+        if (!isInWorkProfile()) {
+            updateLog("Dibatalkan: bukan di dalam Work Profile.")
+            return
+        }
+
+        updateLog("Memproses file untuk $label di Work Profile...")
         val installer = packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
         val sessionId = installer.createSession(params)
@@ -227,7 +253,7 @@ class MainActivity : AppCompatActivity() {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
             val pendingIntent = PendingIntent.getBroadcast(this, sessionId, intent, flags)
 
-            updateLog("Mengirim ${filtered.size} split ($label) ke PackageInstaller...")
+            updateLog("Mengirim ${filtered.size} split ($label) ke PackageInstaller Work Profile...")
             session.commit(pendingIntent.intentSender)
         } catch (e: SecurityException) {
             runCatching { session.abandon() }
