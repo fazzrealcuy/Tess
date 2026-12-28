@@ -12,21 +12,27 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
 import java.util.zip.ZipException
 import java.util.zip.ZipInputStream
 
 class MainActivity : AppCompatActivity() {
 
     data class TargetApp(val label: String, val packageName: String)
+    data class ManifestEntry(val fileName: String, val url: String, val sha256: String)
 
     private val targets = listOf(
         TargetApp("WhatsApp", "com.whatsapp"),
@@ -34,12 +40,14 @@ class MainActivity : AppCompatActivity() {
         TargetApp("Super Proxy", "com.scheler.superproxy")
     )
 
+    private val prefs by lazy { getSharedPreferences("repo_prefs", Context.MODE_PRIVATE) }
+    private lateinit var manifestInput: EditText
     private lateinit var profileStatusText: TextView
     private lateinit var btnCreateProfile: Button
     private lateinit var logText: TextView
     private var activeTarget: TargetApp? = null
     private val rowStatusViews = mutableMapOf<String, TextView>()
-    private val installButtons = mutableListOf<Button>()
+    private val actionButtons = mutableListOf<Button>()
 
     private val pickFileLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -71,7 +79,7 @@ class MainActivity : AppCompatActivity() {
 
         profileStatusText = TextView(this).apply {
             textSize = 15f
-            setPadding(0, 0, 0, 24)
+            setPadding(0, 0, 0, 20)
         }
         root.addView(profileStatusText)
 
@@ -80,6 +88,31 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { startWorkProfileProvisioning() }
         }
         root.addView(btnCreateProfile)
+
+        // Konfigurasi URL manifest.json dari VPS
+        val manifestLabel = TextView(this).apply {
+            text = "URL manifest.json VPS"
+            textSize = 13f
+            setPadding(0, 24, 0, 6)
+        }
+        root.addView(manifestLabel)
+
+        manifestInput = EditText(this).apply {
+            hint = "https://domain-kamu.my.id/apk-repo/manifest.json"
+            setText(prefs.getString("manifest_url", "https://malaysia.fazzpanel.my.id/apk-repo/manifest.json"))
+            setSingleLine(true)
+        }
+        root.addView(manifestInput)
+
+        val btnSaveManifest = Button(this).apply {
+            text = "Simpan URL Manifest"
+            setOnClickListener {
+                val url = manifestInput.text.toString().trim()
+                prefs.edit().putString("manifest_url", url).apply()
+                Toast.makeText(this@MainActivity, "URL manifest disimpan.", Toast.LENGTH_SHORT).show()
+            }
+        }
+        root.addView(btnSaveManifest)
 
         targets.forEach { target ->
             val title = TextView(this).apply {
@@ -93,11 +126,39 @@ class MainActivity : AppCompatActivity() {
             }
             rowStatusViews[target.packageName] = statusView
 
-            val btnRow = LinearLayout(this).apply {
+            val btnRow1 = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
             }
-            val btnInstall = Button(this).apply {
-                text = "Pilih & Pasang (Work)"
+            val btnRepoInstall = Button(this).apply {
+                text = "Unduh & Pasang (Repo)"
+                setOnClickListener {
+                    if (!isInWorkProfile()) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Buka aplikasi ini dari dalam Work Profile (tab Kerja / ikon koper)!",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@setOnClickListener
+                    }
+                    val manifestUrl = manifestInput.text.toString().trim()
+                    prefs.edit().putString("manifest_url", manifestUrl).apply()
+                    Thread { installFromRepo(target, manifestUrl) }.start()
+                }
+            }
+            actionButtons.add(btnRepoInstall)
+
+            val btnOpen = Button(this).apply {
+                text = "Buka"
+                setOnClickListener { launchApp(target.packageName) }
+            }
+            btnRow1.addView(btnRepoInstall)
+            btnRow1.addView(btnOpen)
+
+            val btnRow2 = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            val btnInstallLocal = Button(this).apply {
+                text = "Pilih File Lokal"
                 setOnClickListener {
                     if (!isInWorkProfile()) {
                         Toast.makeText(
@@ -111,18 +172,13 @@ class MainActivity : AppCompatActivity() {
                     pickFileLauncher.launch(arrayOf("*/*"))
                 }
             }
-            installButtons.add(btnInstall)
-
-            val btnOpen = Button(this).apply {
-                text = "Buka"
-                setOnClickListener { launchApp(target.packageName) }
-            }
-            btnRow.addView(btnInstall)
-            btnRow.addView(btnOpen)
+            actionButtons.add(btnInstallLocal)
+            btnRow2.addView(btnInstallLocal)
 
             root.addView(title)
             root.addView(statusView)
-            root.addView(btnRow)
+            root.addView(btnRow1)
+            root.addView(btnRow2)
         }
 
         logText = TextView(this).apply {
@@ -154,7 +210,7 @@ class MainActivity : AppCompatActivity() {
             "Status Profil: PROFIL UTAMA\nBuat Work Profile dulu, lalu buka ikon aplikasi ini yang ada di tab Work (ikon koper) untuk instalasi."
         }
 
-        installButtons.forEach { btn ->
+        actionButtons.forEach { btn ->
             btn.isEnabled = inWork
         }
 
@@ -217,7 +273,153 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun installFromRepo(target: TargetApp, manifestUrl: String) {
+        if (!isInWorkProfile()) {
+            updateLog("Dibatalkan: bukan di dalam Work Profile.")
+            return
+        }
+        if (!manifestUrl.startsWith("https://")) {
+            updateLog("URL manifest harus memakai HTTPS.")
+            return
+        }
+
+        setButtonsEnabled(false)
+        try {
+            updateLog("Mengambil manifest untuk ${target.label}...")
+            val manifestJson = fetchText(manifestUrl)
+            val entry = parseManifestEntry(manifestJson, target.packageName)
+                ?: run {
+                    updateLog("Paket ${target.packageName} tidak ada di manifest.json.")
+                    return
+                }
+
+            val dlDir = File(cacheDir, "repo_downloads").apply { mkdirs() }
+            val safeName = File(entry.fileName).name.ifBlank { "${target.packageName}.apk" }
+            val outFile = File(dlDir, safeName)
+
+            updateLog("Mengunduh ${entry.fileName}...")
+            downloadToFile(entry.url, outFile)
+
+            if (entry.sha256.isNotBlank()) {
+                updateLog("Memverifikasi SHA-256...")
+                val actual = sha256File(outFile)
+                if (!actual.equals(entry.sha256.trim(), ignoreCase = true)) {
+                    outFile.delete()
+                    updateLog("SHA-256 tidak cocok! File dihapus (expected=${entry.sha256.take(12)}..., got=${actual.take(12)}...).")
+                    return
+                }
+            }
+
+            installFromFile(outFile, target.label)
+        } catch (e: Exception) {
+            updateLog("Error repo: ${e.message}")
+        } finally {
+            setButtonsEnabled(true)
+        }
+    }
+
+    private fun fetchText(urlStr: String): String {
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 20_000
+            readTimeout = 30_000
+            setRequestProperty("User-Agent", "WorkProfileInstaller/1.0")
+        }
+        return try {
+            val code = conn.responseCode
+            if (code !in 200..299) throw IllegalStateException("HTTP $code saat ambil manifest")
+            conn.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun parseManifestEntry(jsonStr: String, pkg: String): ManifestEntry? {
+        val root = JSONObject(jsonStr)
+        val apps = root.optJSONObject("apps") ?: return null
+        val obj = apps.optJSONObject(pkg) ?: return null
+        val fileName = obj.optString("fileName", "$pkg.apk")
+        val url = obj.optString("url", "")
+        val sha256 = obj.optString("sha256", "")
+        if (url.isBlank()) return null
+        return ManifestEntry(fileName, url, sha256)
+    }
+
+    private fun downloadToFile(urlStr: String, outFile: File) {
+        val tmpFile = File(outFile.parentFile, "${outFile.name}.part")
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            instanceFollowRedirects = true
+            connectTimeout = 20_000
+            readTimeout = 120_000
+            setRequestProperty("User-Agent", "WorkProfileInstaller/1.0")
+        }
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) throw IllegalStateException("HTTP $code saat mengunduh APK")
+            conn.inputStream.use { input ->
+                FileOutputStream(tmpFile).use { output ->
+                    val buf = ByteArray(64 * 1024)
+                    var read: Int
+                    while (input.read(buf).also { read = it } != -1) {
+                        output.write(buf, 0, read)
+                    }
+                    output.flush()
+                }
+            }
+            if (outFile.exists()) outFile.delete()
+            if (!tmpFile.renameTo(outFile)) {
+                throw IllegalStateException("Gagal memindahkan file unduhan")
+            }
+        } finally {
+            conn.disconnect()
+            if (tmpFile.exists()) tmpFile.delete()
+        }
+    }
+
+    private fun sha256File(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            var read: Int
+            while (input.read(buf).also { read = it } != -1) {
+                digest.update(buf, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
     private fun installFromUri(uri: Uri, label: String) {
+        if (!isInWorkProfile()) {
+            updateLog("Dibatalkan: bukan di dalam Work Profile.")
+            return
+        }
+
+        setButtonsEnabled(false)
+        try {
+            val tempDir = File(cacheDir, "local_pick").apply {
+                deleteRecursively()
+                mkdirs()
+            }
+            val displayName = queryDisplayName(uri).ifBlank { "picked.apk" }
+            val safeName = File(displayName).name
+            val copied = File(tempDir, safeName)
+            val input: InputStream = contentResolver.openInputStream(uri) ?: run {
+                updateLog("File tidak bisa dibuka.")
+                return
+            }
+            input.use { inp -> FileOutputStream(copied).use { inp.copyTo(it) } }
+            installFromFile(copied, label)
+        } catch (e: SecurityException) {
+            updateLog("File tidak bisa dibaca (mungkin pending/di Trash). Pindahkan ke folder Download lalu coba lagi.")
+        } catch (e: Exception) {
+            updateLog("Error: ${e.message}")
+        } finally {
+            setButtonsEnabled(true)
+        }
+    }
+
+    private fun installFromFile(sourceFile: File, label: String) {
         if (!isInWorkProfile()) {
             updateLog("Dibatalkan: bukan di dalam Work Profile.")
             return
@@ -232,14 +434,14 @@ class MainActivity : AppCompatActivity() {
         val session = installer.openSession(sessionId)
 
         try {
-            val tempDir = File(cacheDir, "splits").apply {
+            val extractDir = File(cacheDir, "splits").apply {
                 deleteRecursively()
                 mkdirs()
             }
 
-            val apkFiles = extractApks(uri, tempDir)
+            val apkFiles = extractApksFromFile(sourceFile, extractDir)
             if (apkFiles.isEmpty()) {
-                updateLog("Tidak ada file .apk yang ditemukan di dalam file yang dipilih.")
+                updateLog("Tidak ada file .apk yang ditemukan di dalam file.")
                 session.abandon()
                 return
             }
@@ -261,7 +463,7 @@ class MainActivity : AppCompatActivity() {
             session.commit(pendingIntent.intentSender)
         } catch (e: SecurityException) {
             runCatching { session.abandon() }
-            updateLog("File tidak bisa dibaca (mungkin pending/di Trash). Pindahkan ke folder Download lalu coba lagi.")
+            updateLog("Akses instalasi ditolak oleh kebijakan profil.")
         } catch (e: ZipException) {
             runCatching { session.abandon() }
             updateLog("Arsip rusak/terpotong (${e.message}). Unduh ulang file $label lalu coba lagi.")
@@ -273,23 +475,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun extractApks(uri: Uri, outDir: File): List<File> {
-        val displayName = queryDisplayName(uri).lowercase()
-        val isBundle = displayName.endsWith(".xapk") ||
-            displayName.endsWith(".apks") ||
-            displayName.endsWith(".zip")
+    private fun extractApksFromFile(sourceFile: File, outDir: File): List<File> {
+        val lower = sourceFile.name.lowercase()
+        val isBundle = lower.endsWith(".xapk") ||
+            lower.endsWith(".apks") ||
+            lower.endsWith(".apkm") ||
+            lower.endsWith(".zip")
 
-        val input: InputStream = contentResolver.openInputStream(uri) ?: return emptyList()
-
-        // APK tunggal (misalnya "Whatsapp (1).apk"): salin langsung tanpa ZipInputStream
         if (!isBundle) {
             val outFile = File(outDir, "base.apk")
-            input.use { inp -> FileOutputStream(outFile).use { inp.copyTo(it) } }
+            sourceFile.inputStream().use { inp -> FileOutputStream(outFile).use { inp.copyTo(it) } }
             return listOf(outFile)
         }
 
         val extracted = mutableListOf<File>()
-        ZipInputStream(input.buffered()).use { zip ->
+        ZipInputStream(sourceFile.inputStream().buffered()).use { zip ->
             var entry = zip.nextEntry
             while (entry != null) {
                 if (!entry.isDirectory && entry.name.endsWith(".apk", ignoreCase = true)) {
@@ -325,6 +525,13 @@ class MainActivity : AppCompatActivity() {
                 name.contains(abi.replace("-", "_")) || name.contains(abi)
             }
         }.ifEmpty { files }
+    }
+
+    private fun setButtonsEnabled(enabled: Boolean) {
+        val inWork = isInWorkProfile()
+        runOnUiThread {
+            actionButtons.forEach { it.isEnabled = enabled && inWork }
+        }
     }
 
     private fun updateLog(text: String) {
