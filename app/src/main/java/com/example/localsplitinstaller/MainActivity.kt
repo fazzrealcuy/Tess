@@ -345,37 +345,92 @@ class MainActivity : AppCompatActivity() {
         return ManifestEntry(fileName, url, sha256)
     }
 
-    private fun downloadToFile(urlStr: String, outFile: File) {
+        private fun downloadToFile(urlStr: String, outFile: File) {
         val tmpFile = File(outFile.parentFile, "${outFile.name}.part")
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            instanceFollowRedirects = true
-            connectTimeout = 20_000
-            readTimeout = 120_000
-            setRequestProperty("User-Agent", "WorkProfileInstaller/1.0")
-        }
+        if (tmpFile.exists()) tmpFile.delete()
+
+        var downloaded = 0L
+        var expectedTotal = -1L
+        var attempt = 0
+        val maxAttempts = 6
+
         try {
-            val code = conn.responseCode
-            if (code !in 200..299) throw IllegalStateException("HTTP $code saat mengunduh APK")
-            conn.inputStream.use { input ->
-                FileOutputStream(tmpFile).use { output ->
-                    val buf = ByteArray(64 * 1024)
-                    var read: Int
-                    while (input.read(buf).also { read = it } != -1) {
-                        output.write(buf, 0, read)
+            while (true) {
+                attempt++
+                val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = true
+                    connectTimeout = 20_000
+                    readTimeout = 300_000
+                    setRequestProperty("User-Agent", "WorkProfileInstaller/1.0")
+                    setRequestProperty("Accept-Encoding", "identity")
+                    if (downloaded > 0L) {
+                        setRequestProperty("Range", "bytes=$downloaded-")
                     }
-                    output.flush()
+                }
+
+                try {
+                    val code = conn.responseCode
+                    if (downloaded == 0L && code !in 200..299) {
+                        throw IllegalStateException("HTTP $code saat mengunduh APK")
+                    }
+                    if (downloaded > 0L && code !in listOf(200, 206)) {
+                        // Server tidak mendukung Range: mulai ulang dari 0
+                        downloaded = 0L
+                        tmpFile.delete()
+                        continue
+                    }
+
+                    if (expectedTotal < 0L) {
+                        val contentRange = conn.getHeaderField("Content-Range")
+                        val slashIdx = contentRange?.lastIndexOf('/') ?: -1
+                        if (slashIdx > 0) {
+                            expectedTotal = contentRange!!.substring(slashIdx + 1).trim().toLongOrNull() ?: -1L
+                        } else if (code == 200 && conn.contentLengthLong > 0L) {
+                            expectedTotal = conn.contentLengthLong
+                        }
+                    }
+
+                    conn.inputStream.use { input ->
+                        FileOutputStream(tmpFile, downloaded > 0L).use { output ->
+                            val buf = ByteArray(64 * 1024)
+                            var read: Int
+                            while (input.read(buf).also { read = it } != -1) {
+                                output.write(buf, 0, read)
+                                downloaded += read
+                            }
+                            output.flush()
+                        }
+                    }
+
+                    if (expectedTotal > 0L && downloaded < expectedTotal) {
+                        if (attempt >= maxAttempts) {
+                            throw IllegalStateException("Download terpotong ($downloaded / $expectedTotal byte)")
+                        }
+                        updateLog("Koneksi terputus di ${(downloaded / 1048576)} MB, melanjutkan ($attempt/$maxAttempts)...")
+                        Thread.sleep(1500L * attempt)
+                        continue
+                    }
+                    break
+                } catch (e: Exception) {
+                    if (attempt >= maxAttempts) throw e
+                    updateLog("Retry download ($attempt/$maxAttempts): ${e.message}")
+                    Thread.sleep(1500L * attempt)
+                } finally {
+                    conn.disconnect()
                 }
             }
+
             if (outFile.exists()) outFile.delete()
             if (!tmpFile.renameTo(outFile)) {
                 throw IllegalStateException("Gagal memindahkan file unduhan")
             }
         } finally {
-            conn.disconnect()
             if (tmpFile.exists()) tmpFile.delete()
         }
     }
+
+        
 
     private fun sha256File(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
