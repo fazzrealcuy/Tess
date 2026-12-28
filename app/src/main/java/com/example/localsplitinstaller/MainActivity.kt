@@ -224,6 +224,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         updateLog("Memproses file untuk $label di Work Profile...")
+        runCatching { MyDeviceAdminReceiver.setUnknownSourcesAllowed(this, true) }
+
         val installer = packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
         val sessionId = installer.createSession(params)
