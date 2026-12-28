@@ -18,12 +18,10 @@ class MyDeviceAdminReceiver : DeviceAdminReceiver() {
         dpm.setProfileName(admin, "Work Profile")
         dpm.setProfileEnabled(admin)
 
-        // Coba longgarkan pembatasan instalasi sumber tidak dikenal di Work Profile
         runCatching { setUnknownSourcesAllowed(context, true) }
 
-        // Aktifkan/salin aplikasi yang sudah ada di profil utama ke Work Profile
         val appsToEnable = listOf(
-            context.packageName, // Work Profile Installer itu sendiri
+            context.packageName,
             "com.whatsapp",
             "com.whatsapp.w4b",
             "com.scheler.superproxy"
@@ -35,7 +33,6 @@ class MyDeviceAdminReceiver : DeviceAdminReceiver() {
             }
         }
 
-        // Aktifkan picker/file manager bawaan bila tersedia di profil kerja
         val systemApps = listOf(
             "com.google.android.documentsui",
             "com.android.documentsui"
@@ -53,35 +50,19 @@ class MyDeviceAdminReceiver : DeviceAdminReceiver() {
     }
 
     companion object {
+        @Suppress("DEPRECATION")
         fun setUnknownSourcesAllowed(context: Context, allowed: Boolean) {
             val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
             val admin = ComponentName(context, MyDeviceAdminReceiver::class.java)
             if (!dpm.isProfileOwnerApp(context.packageName)) return
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                if (allowed) {
-                    runCatching {
-                        dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES)
-                    }
-                    runCatching {
-                        dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_FOR_USER)
-                    }
-                } else {
-                    runCatching {
-                        dpm.addUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_FOR_USER)
-                    }
+            if (allowed) {
+                runCatching {
+                    dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES)
                 }
             } else {
-                @Suppress("DEPRECATION")
-                if (allowed) {
-                    runCatching {
-                        dpm.clearUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES)
-                    }
-                } else {
-                    @Suppress("DEPRECATION")
-                    runCatching {
-                        dpm.addUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES)
-                    }
+                runCatching {
+                    dpm.addUserRestriction(admin, UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES)
                 }
             }
         }
