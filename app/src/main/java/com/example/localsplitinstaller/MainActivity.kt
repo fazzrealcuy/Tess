@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -20,6 +21,7 @@ import androidx.appcompat.app.AppCompatActivity
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.util.zip.ZipException
 import java.util.zip.ZipInputStream
 
 class MainActivity : AppCompatActivity() {
@@ -258,6 +260,9 @@ class MainActivity : AppCompatActivity() {
         } catch (e: SecurityException) {
             runCatching { session.abandon() }
             updateLog("File tidak bisa dibaca (mungkin pending/di Trash). Pindahkan ke folder Download lalu coba lagi.")
+        } catch (e: ZipException) {
+            runCatching { session.abandon() }
+            updateLog("Arsip rusak/terpotong (${e.message}). Unduh ulang file $label lalu coba lagi.")
         } catch (e: Exception) {
             runCatching { session.abandon() }
             updateLog("Error: ${e.message}")
@@ -267,19 +272,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun extractApks(uri: Uri, outDir: File): List<File> {
-        val header = ByteArray(4)
-        val read = contentResolver.openInputStream(uri)?.use { it.read(header) } ?: 0
-        val isZip = read >= 2 && header[0] == 'P'.code.toByte() && header[1] == 'K'.code.toByte()
+        val displayName = queryDisplayName(uri).lowercase()
+        val isBundle = displayName.endsWith(".xapk") ||
+            displayName.endsWith(".apks") ||
+            displayName.endsWith(".zip")
 
-        val freshInput: InputStream = contentResolver.openInputStream(uri) ?: return emptyList()
-        if (!isZip) {
+        val input: InputStream = contentResolver.openInputStream(uri) ?: return emptyList()
+
+        // APK tunggal (misalnya "Whatsapp (1).apk"): salin langsung tanpa ZipInputStream
+        if (!isBundle) {
             val outFile = File(outDir, "base.apk")
-            freshInput.use { inp -> FileOutputStream(outFile).use { inp.copyTo(it) } }
+            input.use { inp -> FileOutputStream(outFile).use { inp.copyTo(it) } }
             return listOf(outFile)
         }
 
         val extracted = mutableListOf<File>()
-        ZipInputStream(freshInput.buffered()).use { zip ->
+        ZipInputStream(input.buffered()).use { zip ->
             var entry = zip.nextEntry
             while (entry != null) {
                 if (!entry.isDirectory && entry.name.endsWith(".apk", ignoreCase = true)) {
@@ -292,6 +300,15 @@ class MainActivity : AppCompatActivity() {
             }
         }
         return extracted
+    }
+
+    private fun queryDisplayName(uri: Uri): String {
+        return runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getString(0) else ""
+                } ?: ""
+        }.getOrDefault("")
     }
 
     private fun filterSplitsForDevice(files: List<File>): List<File> {
