@@ -37,7 +37,8 @@ class MainActivity : AppCompatActivity() {
     private val targets = listOf(
         TargetApp("WhatsApp", "com.whatsapp"),
         TargetApp("WhatsApp Business", "com.whatsapp.w4b"),
-        TargetApp("Super Proxy", "com.scheler.superproxy")
+        TargetApp("Super Proxy", "com.scheler.superproxy"),
+        TargetApp("NekoBox", "moe.nb4a")
     )
 
     private val prefs by lazy { getSharedPreferences("repo_prefs", Context.MODE_PRIVATE) }
