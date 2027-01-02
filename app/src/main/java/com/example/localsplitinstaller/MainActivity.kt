@@ -19,6 +19,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -33,6 +34,13 @@ class MainActivity : AppCompatActivity() {
 
     data class TargetApp(val label: String, val packageName: String)
     data class ManifestEntry(val fileName: String, val url: String, val sha256: String)
+    data class ProxyEntry(
+        val name: String,
+        val url: String,
+        val downloadUrl: String,
+        val sha256: String,
+        val size: Long
+    )
 
     private val targets = listOf(
         TargetApp("WhatsApp", "com.whatsapp"),
@@ -45,6 +53,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var manifestInput: EditText
     private lateinit var profileStatusText: TextView
     private lateinit var btnCreateProfile: Button
+    private lateinit var btnLoadProxies: Button
+    private lateinit var proxyContainer: LinearLayout
     private lateinit var logText: TextView
     private var activeTarget: TargetApp? = null
     private val rowStatusViews = mutableMapOf<String, TextView>()
@@ -182,6 +192,31 @@ class MainActivity : AppCompatActivity() {
             root.addView(btnRow2)
         }
 
+        // Bagian file proxy dari VPS
+        val proxyHeader = TextView(this).apply {
+            text = "File Proxy (Repo)"
+            textSize = 15f
+            setPadding(0, 36, 0, 8)
+        }
+        root.addView(proxyHeader)
+
+        btnLoadProxies = Button(this).apply {
+            text = "Muat Daftar Proxy"
+            setOnClickListener {
+                val manifestUrl = manifestInput.text.toString().trim()
+                prefs.edit().putString("manifest_url", manifestUrl).apply()
+                Thread { refreshProxyList(manifestUrl) }.start()
+            }
+        }
+        actionButtons.add(btnLoadProxies)
+        root.addView(btnLoadProxies)
+
+        proxyContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 12, 0, 0)
+        }
+        root.addView(proxyContainer)
+
         logText = TextView(this).apply {
             text = "Siap digunakan."
             setPadding(0, 32, 0, 0)
@@ -274,6 +309,132 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun proxyManifestUrlFrom(manifestUrl: String): String {
+        val clean = manifestUrl.trim()
+        return if (clean.endsWith("/manifest.json")) {
+            clean.removeSuffix("/manifest.json") + "/proxies/proxy_manifest.json"
+        } else {
+            clean.substringBeforeLast('/') + "/proxies/proxy_manifest.json"
+        }
+    }
+
+    private fun refreshProxyList(manifestUrl: String) {
+        if (!manifestUrl.startsWith("https://")) {
+            updateLog("URL manifest harus memakai HTTPS.")
+            return
+        }
+        setButtonsEnabled(false)
+        try {
+            updateLog("Mengambil daftar proxy...")
+            val json = fetchText(proxyManifestUrlFrom(manifestUrl))
+            val root = JSONObject(json)
+            val proxiesObj = root.optJSONObject("proxies") ?: JSONObject()
+            val list = mutableListOf<ProxyEntry>()
+            val keys = proxiesObj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val obj = proxiesObj.optJSONObject(key) ?: continue
+                val url = obj.optString("url", "")
+                val dlUrl = obj.optString("download_url", url)
+                if (url.isBlank() && dlUrl.isBlank()) continue
+                list.add(
+                    ProxyEntry(
+                        name = obj.optString("name", key),
+                        url = url,
+                        downloadUrl = dlUrl.ifBlank { url },
+                        sha256 = obj.optString("sha256", ""),
+                        size = obj.optLong("size", -1L)
+                    )
+                )
+            }
+            list.sortBy { it.name.lowercase() }
+
+            runOnUiThread {
+                proxyContainer.removeAllViews()
+                if (list.isEmpty()) {
+                    proxyContainer.addView(TextView(this).apply { text = "Belum ada file proxy di repo." })
+                } else {
+                    list.forEach { entry ->
+                        val itemBox = LinearLayout(this).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setPadding(0, 12, 0, 12)
+                        }
+                        val sizeText = if (entry.size >= 0) "${(entry.size / 1024.0).let { "%.1f KB".format(it) }}" else ""
+                        itemBox.addView(TextView(this).apply {
+                            text = "${entry.name} $sizeText"
+                            textSize = 14f
+                        })
+
+                        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                        val btnDl = Button(this).apply {
+                            text = "Download"
+                            setOnClickListener {
+                                Thread { downloadAndShareProxy(entry, shareAfter = false) }.start()
+                            }
+                        }
+                        val btnImport = Button(this).apply {
+                            text = "Download & Impor"
+                            setOnClickListener {
+                                Thread { downloadAndShareProxy(entry, shareAfter = true) }.start()
+                            }
+                        }
+                        row.addView(btnDl)
+                        row.addView(btnImport)
+                        itemBox.addView(row)
+                        proxyContainer.addView(itemBox)
+                    }
+                }
+            }
+            updateLog("Daftar proxy dimuat (${list.size} file).")
+        } catch (e: Exception) {
+            updateLog("Error proxy: ${e.message}")
+        } finally {
+            setButtonsEnabled(true)
+        }
+    }
+
+    private fun downloadAndShareProxy(entry: ProxyEntry, shareAfter: Boolean) {
+        setButtonsEnabled(false)
+        try {
+            val dir = File(cacheDir, "proxies").apply { mkdirs() }
+            val safeName = File(entry.name).name.ifBlank { "proxy.conf" }
+            val outFile = File(dir, safeName)
+
+            updateLog("Mengunduh proxy ${entry.name}...")
+            val targetUrl = entry.downloadUrl.ifBlank { entry.url }
+            downloadToFile(targetUrl, outFile)
+
+            if (entry.sha256.isNotBlank()) {
+                updateLog("Memverifikasi SHA-256 proxy...")
+                val actual = sha256File(outFile)
+                if (!actual.equals(entry.sha256.trim(), ignoreCase = true)) {
+                    outFile.delete()
+                    updateLog("SHA-256 proxy tidak cocok! File dihapus.")
+                    return
+                }
+            }
+
+            updateLog("Proxy tersimpan: ${outFile.absolutePath}")
+            if (shareAfter) {
+                val authority = "$packageName.fileprovider"
+                val uri = FileProvider.getUriForFile(this, authority, outFile)
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "*/*"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                val chooser = Intent.createChooser(sendIntent, "Impor ${entry.name}").apply {
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                runOnUiThread { startActivity(chooser) }
+            }
+        } catch (e: Exception) {
+            updateLog("Error download proxy: ${e.message}")
+        } finally {
+            setButtonsEnabled(true)
+        }
+    }
+
     private fun installFromRepo(target: TargetApp, manifestUrl: String) {
         if (!isInWorkProfile()) {
             updateLog("Dibatalkan: bukan di dalam Work Profile.")
@@ -346,7 +507,7 @@ class MainActivity : AppCompatActivity() {
         return ManifestEntry(fileName, url, sha256)
     }
 
-        private fun downloadToFile(urlStr: String, outFile: File) {
+    private fun downloadToFile(urlStr: String, outFile: File) {
         val tmpFile = File(outFile.parentFile, "${outFile.name}.part")
         if (tmpFile.exists()) tmpFile.delete()
 
@@ -373,10 +534,9 @@ class MainActivity : AppCompatActivity() {
                 try {
                     val code = conn.responseCode
                     if (downloaded == 0L && code !in 200..299) {
-                        throw IllegalStateException("HTTP $code saat mengunduh APK")
+                        throw IllegalStateException("HTTP $code saat mengunduh file")
                     }
                     if (downloaded > 0L && code !in listOf(200, 206)) {
-                        // Server tidak mendukung Range: mulai ulang dari 0
                         downloaded = 0L
                         tmpFile.delete()
                         continue
@@ -430,8 +590,6 @@ class MainActivity : AppCompatActivity() {
             if (tmpFile.exists()) tmpFile.delete()
         }
     }
-
-        
 
     private fun sha256File(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
