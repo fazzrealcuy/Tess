@@ -3,6 +3,7 @@ package com.example.localsplitinstaller
 import android.app.PendingIntent
 import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
@@ -10,6 +11,8 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.widget.Button
 import android.widget.EditText
@@ -194,7 +197,7 @@ class MainActivity : AppCompatActivity() {
 
         // Bagian file proxy dari VPS
         val proxyHeader = TextView(this).apply {
-            text = "File Proxy (Repo)"
+            text = "File Proxy (Repo -> Download/proxies)"
             textSize = 15f
             setPadding(0, 36, 0, 8)
         }
@@ -393,6 +396,58 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun saveProxyToProxiesFolder(sourceFile: File, fileName: String): String {
+        val subDir = "${Environment.DIRECTORY_DOWNLOADS}/proxies"
+
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = contentResolver
+            val mimeType = when (fileName.substringAfterLast('.', "").lowercase()) {
+                "json" -> "application/json"
+                "yaml", "yml" -> "text/yaml"
+                "conf", "txt" -> "text/plain"
+                "zip" -> "application/zip"
+                else -> "application/octet-stream"
+            }
+
+            val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} = ?"
+            val selectionArgs = arrayOf(fileName, "$subDir/")
+            resolver.delete(MediaStore.Downloads.EXTERNAL_CONTENT_URI, selection, selectionArgs)
+
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "$subDir/")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("Gagal membuat entri di Download/proxies")
+
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    sourceFile.inputStream().use { inp -> inp.copyTo(out) }
+                } ?: throw IllegalStateException("Gagal membuka output stream MediaStore")
+
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            } catch (e: Exception) {
+                resolver.delete(uri, null, null)
+                throw e
+            }
+            "Download/proxies/$fileName"
+        } else {
+            @Suppress("DEPRECATION")
+            val baseDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            val targetDir = File(baseDir, "proxies").apply { mkdirs() }
+            val targetFile = File(targetDir, fileName)
+            sourceFile.inputStream().use { inp ->
+                FileOutputStream(targetFile).use { inp.copyTo(it) }
+            }
+            targetFile.absolutePath
+        }
+    }
+
     private fun downloadAndShareProxy(entry: ProxyEntry, shareAfter: Boolean) {
         setButtonsEnabled(false)
         try {
@@ -414,7 +469,9 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            updateLog("Proxy tersimpan: ${outFile.absolutePath}")
+            val savedLocation = saveProxyToProxiesFolder(outFile, safeName)
+            updateLog("Proxy tersimpan otomatis di $savedLocation")
+
             if (shareAfter) {
                 val authority = "$packageName.fileprovider"
                 val uri = FileProvider.getUriForFile(this, authority, outFile)
